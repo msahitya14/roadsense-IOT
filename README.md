@@ -204,6 +204,20 @@ Suggested test procedure:
 
    `--plot` saves `logs/reliability-<stamp>.png` with the rate over time (outages shaded), latency, and an inter-arrival histogram. Use `--from HH:MM:SS --to HH:MM:SS` to analyse part of a session.
 
+### Long runs (hours): keep the Mac awake
+
+If the Mac sleeps, the bridge stops. The car then buffers only 1 pose per second, for about 15 minutes, and anything beyond that is lost.
+* **The bridge keeps the Mac awake by itself.** It holds a macOS `caffeinate` assertion against idle and system sleep for as long as it runs, and releases it when it exits. The display can still turn off; that doesn't affect Bluetooth. Use `--allow-sleep` to turn this off.
+* **Keep the lid open and the charger connected.** Closing the lid sleeps the Mac anyway, unless it's in clamshell mode with an external display, keyboard and power. On battery, macOS may still sleep when the battery runs low.
+* **Keep it running if the terminal closes:**
+  ```bash
+  nohup .venv/bin/python tools/ble_bridge.py > logs/bridge.out 2>&1 &
+  ```
+  Or run it inside `tmux`.
+* **The car needs power for the whole test too:** use an always-on power bank, as in the progress report's power-budget notes.
+* **If the Mac does pause anyway** (a manual sleep, or the lid closed), the bridge logs a `host_pause` event with the exact times. `reliability_report.py` then lists "Mac asleep/paused" separately, keeps those gaps out of the link-outage figures, and shades them grey in the plot. Your BLE statistics stay honest.
+* **For the record, use the bridge CSVs, not the dashboard.** A browser tab that's hidden for hours can be throttled, while the bridge writes every frame to `logs/pose-*.csv` as it arrives.
+
 ## MQTT topics and messages
 
 The base topic is `rs/T24`. Every message is JSON. Data messages use QoS 1.

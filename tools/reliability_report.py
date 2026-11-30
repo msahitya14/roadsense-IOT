@@ -10,7 +10,8 @@ What it measures (rx = Mac system time of arrival, t_ms = car clock):
   timing       inter-arrival time at the Mac (jitter) vs. the car's own send interval
   latency      one-way delay above the best case: (rx - t_ms) - min(rx - t_ms). Absolute latency needs
                synchronised clocks; the minimum is the best-case path, so this is the extra queueing delay.
-  outages      periods with no data while the car should be sending (gap > --outage s), and link events
+  outages      periods with no data while the car should be sending (gap > --outage s), and link events.
+               Gaps while the Mac was asleep (bridge `host_pause` events) are reported separately.
   buffering    frames delivered much later than normal = sent from the car's offline buffer after a
                reconnect. Seq gaps spanning ~1 s of car time (or next to late frames) are the buffer's
                1 Hz decimation, not radio loss.
@@ -144,6 +145,14 @@ def analyse(pose_path, a):
     for r in links:
         ev[r["event"]] = ev.get(r["event"], 0) + 1
     statuses = [json.loads(r["detail"]) for r in links if r["event"] == "status" and r["detail"].startswith("{")]
+    # Mac asleep/paused (logged by ble_bridge.py): outages overlapping these are not the radio's fault
+    pauses = []
+    for r in links:
+        if r["event"] == "host_pause" and r["detail"].startswith("{"):
+            d = json.loads(r["detail"]); pauses.append((d["from"], d["to"]))
+    host = lambda s_, e_: any(s_ < pt + 2 and e_ > pf - 2 for pf, pt in pauses)
+    out_host = [o for o in outages if host(o[0], o[1])]
+    out_link = [o for o in outages if not host(o[0], o[1])]
 
     # ---- print
     print(f"\n=== {pose_path.name}   {hms(rx[0])} -> {hms(rx[-1])}   ({dur/60:.1f} min) ===")
@@ -160,10 +169,15 @@ def analyse(pose_path, a):
           f"p99 {pct(lat[live],99):.0f}  max {lat[live].max():.0f}")
     print(f"buffered frames   {int(late.sum())} delivered > {late_thr:.0f} ms late (offline buffer after reconnect)")
     print(f"clock drift       {drift_ppm:+.0f} ppm (car vs Mac)" if not math.isnan(drift_ppm) else "clock drift       n/a (< 60 s)")
-    print(f"outages           {len(outages)} gaps > {a.outage:g} s driving / {a.park_outage:g} s parked"
-          + (f", longest {max(o[2] for o in outages):.1f} s" if outages else ""))
-    for s, e, g in outages[:10]:
+    print(f"outages           {len(out_link)} link outages (gaps > {a.outage:g} s driving / {a.park_outage:g} s parked)"
+          + (f", longest {max(o[2] for o in out_link):.1f} s" if out_link else ""))
+    for s, e, g in out_link[:10]:
         print(f"                  {hms(s)} -> {hms(e)}  {g:6.1f} s")
+    if pauses:
+        print(f"Mac asleep/paused {len(pauses)} times, {sum(t - f for f, t in pauses):.0f} s total "
+              f"({len(out_host)} data gaps caused by it, excluded from link outages)")
+        for f_, t_ in pauses[:10]:
+            print(f"                  {hms(f_)} -> {hms(t_)}  {t_ - f_:6.1f} s")
     if ev:
         print("link events       " + ", ".join(f"{k} {v}" for k, v in sorted(ev.items())))
     if statuses:
@@ -172,12 +186,12 @@ def analyse(pose_path, a):
                                              ("queued", "dropped", "reconnects", "ble_err", "imu_err", "tx_hz") if k in last))
 
     if a.plot:
-        plot(pose_path, rx, lat, ia, mv, outages)
+        plot(pose_path, rx, lat, ia, mv, out_link, out_host)
     return dict(name=pose_path.name, minutes=dur / 60, poses=len(poses), loss_pct=loss_pct, lat_p95=pct(lat[live], 95),
-                ia_p95=pct(ia, 95), outages=len(outages))
+                ia_p95=pct(ia, 95), outages=len(out_link))
 
 
-def plot(pose_path, rx, lat, ia, mv, outages):
+def plot(pose_path, rx, lat, ia, mv, outages, host_gaps=()):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -192,7 +206,9 @@ def plot(pose_path, rx, lat, ia, mv, outages):
     ax[0].plot(np.arange(len(cnt)) / 60.0, cnt, lw=0.8)
     for s, e, g in outages:
         ax[0].axvspan((s - rx[0]) / 60, (e - rx[0]) / 60, color="red", alpha=0.2)
-    ax[0].set_ylabel("frames / s"); ax[0].set_title("Received rate (red = outage)")
+    for s, e, g in host_gaps:
+        ax[0].axvspan((s - rx[0]) / 60, (e - rx[0]) / 60, color="grey", alpha=0.3)
+    ax[0].set_ylabel("frames / s"); ax[0].set_title("Received rate (red = link outage, grey = Mac asleep)")
     ax[1].plot(t, lat, ".", ms=2)
     ax[1].set_ylabel("latency above best (ms)"); ax[1].set_yscale("symlog", linthresh=100)
     ax[1].set_xlabel("minutes")

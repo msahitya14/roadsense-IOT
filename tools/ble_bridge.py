@@ -11,7 +11,7 @@ work unchanged. Commands published on rs/T24/cmd/rs01 (dashboard buttons) are wr
 
 First run: macOS asks to allow Bluetooth for Terminal/Python (System Settings > Privacy > Bluetooth).
 """
-import argparse, asyncio, json, struct, sys, time
+import argparse, asyncio, json, os, shutil, struct, subprocess, sys, time
 
 from bleak import BleakClient, BleakScanner
 
@@ -158,6 +158,19 @@ class Bridge:
             asyncio.run_coroutine_threadsafe(self.send_cmd(cmd), self.loop)
 
     # ---------------------------------------------------------------- main loop
+    async def pause_watch(self):
+        """Detect the Mac sleeping/freezing: this loop should tick every second; a big jump means the whole
+        process was paused. Logged as `host_pause` so reliability_report.py doesn't blame the BLE link."""
+        last = time.time()
+        while True:
+            await asyncio.sleep(1)
+            now = time.time()
+            if now - last > 5:
+                print(f"! Mac was asleep/paused for {now - last:.0f} s", flush=True)
+                if self.csv:
+                    self.csv.link("host_pause", {"from": round(last, 3), "to": round(now, 3), "seconds": round(now - last, 1)})
+            last = now
+
     async def stats_task(self):
         while True:
             await asyncio.sleep(5)
@@ -177,6 +190,7 @@ class Bridge:
             self.mq.on_connect = lambda cl, *_: cl.subscribe(f"{self.base}/cmd/{self.dev}", qos=1)
             self.mq.loop_start()
         asyncio.create_task(self.stats_task())
+        asyncio.create_task(self.pause_watch())
         while True:
             print(f"scanning for {self.a.name} ...", flush=True)
             dev = await BleakScanner.find_device_by_name(self.a.name, timeout=10)
@@ -204,6 +218,17 @@ class Bridge:
             await asyncio.sleep(1)
 
 
+def keep_awake():
+    """macOS: hold a 'no idle/system sleep' assertion for as long as this process lives (caffeinate -w PID).
+    The display may still turn off; that does not affect Bluetooth. Closing the lid still sleeps the Mac."""
+    if sys.platform != "darwin" or not shutil.which("caffeinate"):
+        return None
+    proc = subprocess.Popen(["caffeinate", "-i", "-s", "-m", "-w", str(os.getpid())])
+    print(f"keeping the Mac awake while the bridge runs (caffeinate pid {proc.pid}); keep the lid OPEN, "
+          f"on the charger", flush=True)
+    return proc
+
+
 def main():
     ap = mc.add_args(argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter),
                      role="device")
@@ -213,8 +238,11 @@ def main():
     ap.add_argument("--no-mqtt", action="store_true", help="don't use a broker; implies --log")
     ap.add_argument("--log", action="store_true", help="also write logs/ble-*.jsonl (same format as logger.py)")
     ap.add_argument("--no-csv", action="store_true", help="don't write logs/pose|pothole|link|raw-*.csv")
+    ap.add_argument("--allow-sleep", action="store_true", help="don't keep the Mac awake while the bridge runs")
     a = ap.parse_args()
     a.log = a.log or a.no_mqtt
+    if not a.allow_sleep:
+        keep_awake()
     try:
         asyncio.run(Bridge(a).run())
     except KeyboardInterrupt:
