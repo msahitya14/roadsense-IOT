@@ -167,10 +167,18 @@ static void sensorTask(void*) {
     }
 
     ImuSample s;
-    if (!imuRead(s)) { imuErrors++; continue; }
+    if (!imuRead(s)) {  // keep lastUs: the next good sample's dt spans the gap
+      imuErrors++;
+      last = xTaskGetTickCount();  // no back-to-back catch-up burst after the ~1 s driver timeout
+      continue;
+    }
     uint32_t now = micros();
     float dt = (now - lastUs) * 1e-6f;
     lastUs = now;
+    if (dt > 0.05f) {  // stalled (I2C timeout): carry the driving state through the gap instead of dropping it
+      if (dt < 5.0f) est.bridgeGap(dt - 1.0f / SAMPLE_HZ);
+      last = xTaskGetTickCount();
+    }
     if (dt <= 0 || dt > 0.05f) dt = 1.0f / SAMPLE_HZ;
     est.update(s, dt);
 
@@ -226,14 +234,14 @@ static void onMqttMessage(String& topic, String& payload) {
 }
 
 static void publishStatus() {
-  char b[256];
+  char b[320];
   snprintf(b, sizeof(b),
            "{\"dev\":\"%s\",\"state\":\"online\",\"ip\":\"%s\",\"rssi\":%d,\"up_s\":%lu,\"queued\":%u,"
-           "\"dropped\":%lu,\"reconnects\":%lu,\"imu_err\":%lu}",
+           "\"dropped\":%lu,\"reconnects\":%lu,\"imu_err\":%lu,\"imu_spikes\":%lu,\"imu_gap_s\":%.1f}",
            DEVICE_ID, (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(), apMode ? 0 : WiFi.RSSI(),
            (unsigned long)(millis() / 1000),
            (unsigned)uxQueueMessagesWaiting(qPose), (unsigned long)droppedMsgs, (unsigned long)reconnects,
-           (unsigned long)imuErrors);
+           (unsigned long)imuErrors, (unsigned long)est.spikes(), est.gapS());
   mqtt.publish(tStatus, b, true, 1);
 }
 
@@ -308,13 +316,13 @@ static void startAP() {
 
 // ------------------------------------------------------------------ BLE transport
 static void bleStatus() {
-  char b[240];
+  char b[300];  // must also fit one BLE notification (MTU 247 -> 243 bytes incl. type)
   snprintf(b, sizeof(b),
            "{\"dev\":\"%s\",\"state\":\"online\",\"link\":\"ble\",\"mtu\":%u,\"up_s\":%lu,\"queued\":%u,"
-           "\"dropped\":%lu,\"reconnects\":%lu,\"imu_err\":%lu,\"ble_err\":%lu,\"tx_hz\":%.1f}",
+           "\"dropped\":%lu,\"reconnects\":%lu,\"imu_err\":%lu,\"imu_spikes\":%lu,\"imu_gap_s\":%.1f,\"ble_err\":%lu,\"tx_hz\":%.1f}",
            DEVICE_ID, (unsigned)(blePayloadMax() + 3), (unsigned long)(millis() / 1000),
            (unsigned)uxQueueMessagesWaiting(qPose), (unsigned long)droppedMsgs, (unsigned long)reconnects,
-           (unsigned long)imuErrors, (unsigned long)bleNotifyErrors(), (float)g_txRate);
+           (unsigned long)imuErrors, (unsigned long)est.spikes(), est.gapS(), (unsigned long)bleNotifyErrors(), (float)g_txRate);
   bleSendText(FRAME_STATUS, b);
 }
 
@@ -384,11 +392,11 @@ void setup() {
   uiBegin();
   uiLines("RoadSense " DEVICE_ID, "booting...", "looking for MPU-6050");
 
-  // try both addresses at 400 kHz, then at 100 kHz (long wires / weak pull-ups)
+  // 100 kHz first: a 14-byte read still takes < 2 ms, and the slower edges survive motor noise better
   const uint8_t addrs[2] = {MPU_ADDR, MPU_ADDR == 0x68 ? 0x69 : 0x68};
   int who = -1;
   Serial.println("I2C bus recovery: " + i2cRecover(I2C_SDA, I2C_SCL));
-  for (uint32_t hz : {400000u, 100000u}) {
+  for (uint32_t hz : {100000u, 400000u}) {
     for (uint8_t a : addrs) {
       if (who < 0) {
         who = imuBegin(I2C_SDA, I2C_SCL, a, hz);

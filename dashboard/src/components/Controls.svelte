@@ -13,8 +13,8 @@
     if (app.params?.txHz != null) txHz = app.params.txHz;
     if (app.params?.parkS != null) parkS = app.params.parkS;
   });
-  const PARAM_ORDER = ['v0', 'spdMode', 'kVib', 'vibRef', 'gyroScale', 'movTh', 'txHz', 'parkS', 'surfT1', 'surfT2',
-    'potNeg', 'potPos', 'potBig', 'label'];
+  const PARAM_ORDER = ['v0', 'spdMode', 'kVib', 'vibRef', 'gyroScale', 'movTh', 'movWin', 'yawDead', 'txHz', 'parkS',
+    'surfT1', 'surfT2', 'potNeg', 'potPos', 'potBig', 'spikes', 'label'];
 </script>
 
 <div class="card">

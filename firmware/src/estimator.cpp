@@ -14,7 +14,7 @@ static uint32_t nowTs() {
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 void Estimator::setDefaults() {
-  p_ = {0.80f, 0.15f, 0, 1.0f, 0.035f, -0.60f, 0.90f, 1.80f, 0.08f, 0.20f, 0.0f, 50, 5.0f};
+  p_ = {0.80f, 0.15f, 0, 1.0f, 0.035f, -0.60f, 0.90f, 1.80f, 0.08f, 0.20f, 0.0f, 50, 5.0f, 2, 2.0f};
 }
 
 void Estimator::begin() {
@@ -33,6 +33,8 @@ void Estimator::begin() {
   p_.kVib = prefs.getFloat("kVib", p_.kVib);
   p_.txHz = prefs.getInt("txHz", p_.txHz);
   p_.parkS = prefs.getFloat("parkS", p_.parkS);
+  p_.movWin = prefs.getInt("movWin", p_.movWin);
+  p_.yawDead = prefs.getFloat("yawDead", p_.yawDead);
 }
 
 void Estimator::save() {
@@ -49,6 +51,8 @@ void Estimator::save() {
   prefs.putFloat("kVib", p_.kVib);
   prefs.putInt("txHz", p_.txHz);
   prefs.putFloat("parkS", p_.parkS);
+  prefs.putInt("movWin", p_.movWin);
+  prefs.putFloat("yawDead", p_.yawDead);
 }
 
 bool Estimator::calibrateStill(uint32_t ms, String& msg) {
@@ -109,7 +113,57 @@ void Estimator::flagPothole() {
   refractory_ = 0.6f;
 }
 
-void Estimator::update(const ImuSample& s, float dt) {
+// sd of a window after dropping the `trim` samples furthest from the mean (robust to short glitch bursts;
+// continuous driving vibration is barely changed by dropping 3 of 50 samples)
+static float trimmedSd(const float* x, int n, int trim) {
+  float m = 0;
+  for (int i = 0; i < n; i++) m += x[i];
+  m /= n;
+  bool drop[64] = {false};
+  for (int k = 0; k < trim && k < n - 2; k++) {
+    int worst = -1; float wd = -1;
+    for (int i = 0; i < n; i++) if (!drop[i] && fabsf(x[i] - m) > wd) { wd = fabsf(x[i] - m); worst = i; }
+    drop[worst] = true;
+  }
+  float s = 0, s2 = 0; int c = 0;
+  for (int i = 0; i < n; i++) if (!drop[i]) { s += x[i]; s2 += x[i] * x[i]; c++; }
+  float mm = s / c;
+  return sqrtf(fmaxf(s2 / c - mm * mm, 0));
+}
+
+// Driving confirmed late (movWin windows): add the confirmation time back so real drives lose no distance.
+void Estimator::creditDrive(float t) {
+  float v = p_.spdMode == 1 ? p_.v0 * clampf(vibRms_ / p_.vibRef, 0.3f, 2.0f)
+          : p_.spdMode == 2 ? fmaxf(p_.v0 + p_.kVib * vibRms_, 0.0f) : p_.v0;
+  float th = theta_ * DEG_TO_RAD;
+  x_ += v * cosf(th) * t; y_ += v * sinf(th) * t; dist_ += v * t;
+  drvS_ += t; vibInt_ += vibRms_ * t;
+  if (dcalActive_) { dcalTime_ += t; dcalVib_ += vibRms_ * t; }
+}
+
+void Estimator::bridgeGap(float t) {
+  if (t <= 0) return;
+  gapS_ += t;
+  if (moving_) creditDrive(t);
+  else stillTime_ += t;
+}
+
+void Estimator::update(const ImuSample& raw, float dt) {
+  // ---- isolated-spike filter (1-sample delay). On a still table the IMU produced single-sample glitches
+  //      ~every 4 s (0.13 g window sd) that started fake "driving". A sample is a glitch if it jumps > G away
+  //      from BOTH neighbours while the neighbours agree; the sensor's 94 Hz low-pass makes that impossible
+  //      for real motion, so vibration and potholes pass untouched.
+  if (hN_ == 0) { h1_ = h2_ = raw; hN_ = 1; return; }
+  ImuSample s = h1_;
+  bool spike = false;
+  auto fix = [&](float& m, float p, float n, float G) {
+    if (fabsf(m - p) > G && fabsf(m - n) > G && fabsf(p - n) < 0.5f * G) { m = 0.5f * (p + n); spike = true; }
+  };
+  fix(s.ax, h2_.ax, raw.ax, 0.5f); fix(s.ay, h2_.ay, raw.ay, 0.5f); fix(s.az, h2_.az, raw.az, 0.5f);
+  fix(s.gx, h2_.gx, raw.gx, 50.f); fix(s.gy, h2_.gy, raw.gy, 50.f); fix(s.gz, h2_.gz, raw.gz, 50.f);
+  if (spike) spikes_++;
+  h2_ = s; h1_ = raw;
+
   // bias-corrected gyro and projections onto the "up" axis
   float wx = s.gx - bx_, wy = s.gy - by_, wz = s.gz - bz_;
   float yawRaw = wx * ux_ + wy * uy_ + wz * uz_;         // dps, CCW seen from above
@@ -120,13 +174,21 @@ void Estimator::update(const ImuSample& s, float dt) {
   float azl = (s.ax * ux_ + s.ay * uy_ + s.az * uz_) - gMag_;  // vertical linear accel, g
 
   // ---- driving detection: |accel| std over 0.25 s, 0.75 s hang time
-  mwN_++; mwSum_ += amag; mwSq_ += amag * amag;
+  mwBuf_[mwN_++] = amag;
   if (mwN_ >= SAMPLE_HZ / 4) {
-    float m = mwSum_ / mwN_;
-    accSd_ = sqrtf(fmaxf(mwSq_ / mwN_ - m * m, 0));
-    if (accSd_ > p_.movTh) { moving_ = true; quietWins_ = 0; }
-    else if (moving_ && ++quietWins_ >= 3) moving_ = false;
-    mwN_ = 0; mwSum_ = mwSq_ = 0;
+    accSd_ = trimmedSd(mwBuf_, mwN_, 3);
+    if (accSd_ > p_.movTh) {
+      quietWins_ = 0;
+      // need movWin consecutive hot windows to START driving (a bump or glitch is one window)
+      if (!moving_ && ++hotWins_ >= max(p_.movWin, 1)) {
+        moving_ = true;
+        creditDrive((max(p_.movWin, 1) - 1) * 0.25f);
+      }
+    } else {
+      hotWins_ = 0;
+      if (moving_ && ++quietWins_ >= 3) moving_ = false;
+    }
+    mwN_ = 0;
   }
   stillTime_ = moving_ ? 0 : stillTime_ + dt;
 
@@ -142,7 +204,7 @@ void Estimator::update(const ImuSample& s, float dt) {
 
   // ---- heading (deg, CCW positive, 0 = direction the car faced at reset)
   if (tcalActive_) tcalRaw_ += yawRaw * dt;
-  bool deadband = !moving_ && stillTime_ > 1.0f && fabsf(yaw) < 2.0f;
+  bool deadband = !moving_ && fabsf(yaw) < p_.yawDead;  // parked: freeze heading unless turned by hand
   if (!deadband) { theta_ += yaw * dt; yawRawCum_ += yawRaw * dt; }
   while (theta_ >= 180) theta_ -= 360;
   while (theta_ < -180) theta_ += 360;
@@ -249,14 +311,15 @@ bool Estimator::potholeReady(PotholeMsg& out) {
 }
 
 String Estimator::paramsJson() const {
-  char b[420];
+  char b[512];
   snprintf(b, sizeof(b),
            "{\"v0\":%.4f,\"vibRef\":%.4f,\"spdMode\":%d,\"gyroScale\":%.4f,\"movTh\":%.4f,"
            "\"potNeg\":%.3f,\"potPos\":%.3f,\"potBig\":%.3f,\"surfT1\":%.4f,\"surfT2\":%.4f,\"kVib\":%.4f,"
-           "\"txHz\":%d,\"parkS\":%.1f,"
+           "\"txHz\":%d,\"parkS\":%.1f,\"movWin\":%d,\"yawDead\":%.1f,\"spikes\":%lu,"
            "\"bias\":[%.3f,%.3f,%.3f],\"label\":\"%s\"}",
            p_.v0, p_.vibRef, p_.spdMode, p_.gyroScale, p_.movTh, p_.potNeg, p_.potPos, p_.potBig,
-           p_.surfT1, p_.surfT2, p_.kVib, p_.txHz, p_.parkS, bx_, by_, bz_, label_);
+           p_.surfT1, p_.surfT2, p_.kVib, p_.txHz, p_.parkS, p_.movWin, p_.yawDead,
+           (unsigned long)spikes_, bx_, by_, bz_, label_);
   return String(b);
 }
 
@@ -268,7 +331,7 @@ static const char* HELP =
     "  anchor <x> <y> [hdg] re-anchor pose at a known waypoint (m, m, deg)\n"
     "  dcal start | dcal end <meters>   distance/speed calibration run\n"
     "  tcal start | tcal end <degrees>  gyro/turn calibration\n"
-    "  set <key> <value>    keys: v0 vibRef spdMode kVib gyroScale movTh potNeg potPos potBig surfT1 surfT2 txHz parkS\n"
+    "  set <key> <value>    keys: v0 vibRef spdMode kVib gyroScale movTh movWin yawDead potNeg potPos potBig surfT1 surfT2 txHz parkS\n"
     "  label <name>         tag following pose messages (asphalt/gravel/grass...) for data collection\n"
     "  stream <hz>          raw IMU CSV on serial (0 = off, max 100)\n"
     "  raw on|off           200 Hz raw IMU over BLE (saved by tools/ble_bridge.py)\n"
@@ -368,6 +431,8 @@ String Estimator::command(const String& lineIn) {
     else if (k == "kVib") p_.kVib = v1;
     else if (k == "txHz") p_.txHz = constrain((int)v1, 1, 100);
     else if (k == "parkS") p_.parkS = fmaxf(v1, 0.2f);
+    else if (k == "movWin") p_.movWin = constrain((int)v1, 1, 8);
+    else if (k == "yawDead") p_.yawDead = fmaxf(v1, 0.0f);
     else return "unknown key " + k;
     save();
     return "set " + k + " = " + String(v1, 4) + " (saved)";

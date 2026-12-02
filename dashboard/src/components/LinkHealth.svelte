@@ -27,6 +27,8 @@
         <tr><td>Uptime</td><td>{dur(st.up_s)}</td></tr>
         <tr><td>Queued on car · dropped</td><td class={cls(st.dropped ?? 0, 1, 100)}>{st.queued ?? '–'} · {st.dropped ?? '–'}</td></tr>
         <tr><td>Reconnects · BLE errors · IMU errors</td><td>{st.reconnects ?? '–'} · {st.ble_err ?? '–'} · {st.imu_err ?? '–'}</td></tr>
+        {#if st.imu_spikes != null}<tr><td>IMU glitch samples repaired</td><td>{st.imu_spikes} <span class="mut">({f(st.imu_spikes / Math.max(st.up_s, 1) * 60, 1)}/min)</span></td></tr>{/if}
+        {#if st.imu_gap_s != null}<tr><td>Sensor stalls bridged</td><td class={cls(st.imu_gap_s, 1, 30)}>{f(st.imu_gap_s, 1)} s <span class="mut">(I2C errors, ~1 s each)</span></td></tr>{/if}
       {/if}
     </tbody>
   </table>

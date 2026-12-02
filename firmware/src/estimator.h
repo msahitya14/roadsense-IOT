@@ -17,6 +17,8 @@ struct Params {
   float kVib;       // m/s per g  (spdMode 2: v = v0 + kVib * vib)
   int   txHz;       // pose messages per second while driving (1..100)
   float parkS;      // seconds between pose messages while parked
+  int   movWin;     //       consecutive 0.25 s windows above movTh needed to start "driving" (glitch immunity)
+  float yawDead;    // dps   while parked, heading is frozen unless |yaw rate| exceeds this (car turned by hand)
 };
 
 struct PoseMsg {
@@ -60,6 +62,11 @@ class Estimator {
   bool potholeReady(PotholeMsg& out);
   String command(const String& line);
   String paramsJson() const;
+  uint32_t spikes() const { return spikes_; }  // isolated IMU glitch samples repaired
+  // The sensor loop missed `t` seconds (an I2C error blocks ~1 s in the ESP-IDF 4.4 driver).
+  // Keep the current state through the gap: while driving, credit the time as driving.
+  void bridgeGap(float t);
+  float gapS() const { return gapS_; }  // total seconds bridged since boot
   void snapshot(DebugSnap& out);  // thread-safe copy for the display task
   int streamHz = 0;    // raw serial stream rate (0 = off)
   bool rawLink = false;  // 200 Hz raw IMU over BLE while connected (`raw on`)
@@ -95,7 +102,12 @@ class Estimator {
   float stillTime_ = 0;
 
   // windows
-  int mwN_ = 0; float mwSum_ = 0, mwSq_ = 0; int quietWins_ = 0; float accSd_ = 0;
+  int mwN_ = 0; float mwBuf_[64]; int quietWins_ = 0, hotWins_ = 0; float accSd_ = 0;
+  ImuSample h1_{}, h2_{};  // 1-sample delay line for the isolated-spike filter: h2_ = previous, h1_ = pending
+  int hN_ = 0;
+  uint32_t spikes_ = 0;
+  float gapS_ = 0;
+  void creditDrive(float t);
   int swN_ = 0; float swSum_ = 0, swSq_ = 0; float vibRms_ = 0;
   int poseCnt_ = 0;
   bool lastSentMoving_ = false;

@@ -157,12 +157,28 @@ Keep the car still for the first 2 seconds (gyro calibration). The OLED header s
 | 8 | Pothole thresholds (`potNeg`, `potPos`, `potBig`) | firmware README |
 | 9 | Reliability and power: reconnects, buffering, current vs budget | Status topic, `queued` / `dropped` |
 
-### Calibration in short
+### Calibration in short: the dashboard's Calibration tab
 
-Drive from the **same start point** to many end points (straight runs, left and right turns, L-shapes), and measure every true end point (tape measure or Google Maps). Then:
+1. **Set up:** run `broker/run.sh` and `tools/ble_bridge.py`, open http://localhost:8000, and go to the **Calibration** tab.
+2. **Drive a run:**
+   1. Put the car on the start mark and choose a speed tag (slow / medium / fast, or a throttle %).
+   2. Press **Start run**. The dashboard sends `reset` and `label runNN`. Keep the car still for about 3 s.
+   3. Drive to the end point and stop completely, then press **End run**.
+   4. During the run, the tab shows live driving time, estimated distance, raw yaw and mean vibration.
+3. **Measure:** enter the start → end distance from your **scale/tape**. Optionally add the sideways offset and final heading. For long runs you can instead pick the start and end on the map and use the map distance.
+4. **Repeat** at several speeds and lengths: 2–4 runs per speed is a good start.
+5. **Fit:** the tab fits both models live and shows each one's leave-one-out error:
+   * **D1** constant speed, $L = v_0 T$
+   * **D2** speed from vibration, $L = v_0 T + k_v\!\int\!\sigma_z\,dt$
+
+   It recommends one. **apply** sends the `set spdMode/v0/kVib` (and `gyroScale`, if you measured turns) commands to the car. The charts show true speed vs vibration per run, and measured vs predicted distance.
+6. **Export runs CSV** for the report or the offline tool. Runs are kept in the browser until you clear them.
+
+The offline equivalent of step 5, with the joint end-point fit and plots:
 
 ```bash
-python tools/fit_calibration.py logs/session-*.jsonl --runs calib/runs.csv --plot
+python tools/fit_calibration.py logs/pose-*.csv --runs calib-runs-<stamp>.csv --plot   # bridge CSVs + exported runs
+python tools/fit_calibration.py logs/session-*.jsonl --runs calib/runs.csv --plot     # logger JSONL + hand-written runs
 ```
 
 The script fits these models with Levenberg–Marquardt and ranks them by leave-one-out error:

@@ -67,6 +67,7 @@ int imuBegin(int sda, int scl, uint8_t addr, uint32_t hz) {
   s_addr = addr;
   Wire.begin(sda, scl);   // a second call is a no-op, so set the clock separately
   Wire.setClock(hz);
+  Wire.setTimeOut(10);  // ms (the IDF 4.4 driver may still block ~1 s on a bus error; main.cpp bridges that)
   int who = readReg(0x75);
   if (who < 0) return -1;
   writeReg(0x6B, 0x80);          // device reset

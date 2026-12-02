@@ -137,6 +137,8 @@ $$e_{(i)} = \frac{e_i}{1 - h_{ii}}, \qquad H = X(X^\top X)^{-1}X^\top$$
 
 ## 3. Data-collection protocol (start → end runs)
 
+> The dashboard's **Calibration tab** runs this protocol for you. Start/End run sends `reset` and `label runNN`, records $T$, $V$ and $\Psi$ for the run, and takes your scale measurement. It then fits D1/D2 live with leave-one-out error and can apply the result to the car. The steps below are the manual and offline version.
+
 1. **Fixed start.** Tape a start line and mark which way the car faces. Measure the start bearing with a phone compass or Google Maps, and note the start lat/lon.
 2. **Fixed throttle.** Tape the transmitter trigger or use a throttle limiter, so every run uses the same throttle. This matters more than anything else.
 3. **For each run:**
@@ -155,6 +157,13 @@ $$e_{(i)} = \frac{e_i}{1 - h_{ii}}, \qquad H = X(X^\top X)^{-1}X^\top$$
    python tools/fit_calibration.py logs/*.jsonl --runs calib/runs.csv --origin 33.64301,-117.84170,90 --plot
    ```
    It prints the best model's `set spdMode/v0/kVib/gyroScale` commands. `calib/fit.png` shows every re-integrated run against the measured end points; put it in the report.
+
+   With the BLE bridge and the dashboard's Calibration tab, use the pose CSV and the exported runs file instead:
+   ```bash
+   python tools/fit_calibration.py logs/pose-<stamp>.csv --runs ~/Downloads/calib-runs-<stamp>.csv
+   ```
+   Without `--origin`, map end points are ignored and only the path length (and heading, if entered) is fitted.
+   The fitter also repairs **sensor stalls** in logs from older firmware: an I2C error froze the sensor loop for ~1 s and that second was not counted as driving. It prints `repaired N sensor stalls` when it does this. The current firmware bridges stalls itself and reports the total as `imu_gap_s` (dashboard → Link health).
 7. **Validate** on 3–5 new runs that weren't used in the fit, and report that error.
 
 ---

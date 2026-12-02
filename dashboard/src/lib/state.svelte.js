@@ -9,6 +9,7 @@ export const BASE = 'rs/T24';
 export const DEV = 'rs01';
 
 export const data = { poses: [], potholes: [], testRows: [], allRows: [] };
+export const poseListeners = new Set();  // other modules (calibration) can watch every pose
 export const live = new LinkStats();   // since the dashboard connected
 export const test = new LinkStats();   // reliability test window
 
@@ -31,6 +32,7 @@ export const app = $state({
   log: [],
   test: { running: false, start: null, stop: null },
   chartWindow: 60,
+  tab: load('tab', 'live'),  // 'live' | 'calib'
 });
 
 let client = null;
@@ -79,6 +81,7 @@ function onMessage(topic, buf) {
     data.allRows.push(m);
     live.onFrame(m, rx, true);
     if (app.test.running) { test.onFrame(m, rx, true); data.testRows.push(m); }
+    for (const f of poseListeners) f(m);
     dirty = true;
   } else if (kind === 'pothole' && m) {
     m._rx = rx; m._topic = 'pothole';

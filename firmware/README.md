@@ -120,7 +120,9 @@ Commands are accepted from the serial monitor, from the dashboard, or on `rs/T24
 | `gyroScale` | 1.0 | heading = gyroScale × raw yaw integral |
 | `txHz` | 50 | pose messages per second while driving (1–100) |
 | `parkS` | 5 | seconds between pose messages while parked |
-| `movTh` | 0.035 g | driving threshold on the accel-magnitude std |
+| `movTh` | 0.035 g | driving threshold on the accel-magnitude std (3 most extreme of the 50 samples in each 0.25 s window are ignored) |
+| `movWin` | 2 | consecutive 0.25 s windows above `movTh` needed to start "driving"; the confirmation time is credited back |
+| `yawDead` | 2 °/s | while parked, heading is frozen unless the turn rate exceeds this (e.g. the car turned by hand). Raise it (e.g. 5) if heading still creeps while parked; lower it if slow hand rotations are missed |
 | `surfT1`, `surfT2` | 0.08, 0.20 g | surface class boundaries on the 1-s vertical RMS |
 | `potNeg`, `potPos`, `potBig` | −0.6, 0.9, 1.8 g | pothole dip, spike and single-spike thresholds |
 
@@ -145,4 +147,5 @@ Commands are accepted from the serial monitor, from the dashboard, or on `rs/T24
 | `MQTT connect failed (lastError -3)` | TCP can't reach the broker: wrong host, broker not running, devices isolated, or a VPN/firewall on the laptop |
 | `MQTT connect failed (… returnCode 5)` | Wrong MQTT username or password, or not allowed by the ACL |
 | Heading drifts while parked | Run `calib` with the car still. Park for at least 2 s so bias tracking runs |
-| Distance grows while parked | Raise `movTh` |
+| Distance grows while parked | Check `imu_spikes` in the status / dashboard. Isolated sensor glitches are repaired automatically; if fake driving persists, `set movWin 3` or raise `movTh`. Check the IMU's 3V3/GND and I2C wiring (short leads, away from the motor) |
+| Heading creeps while parked | `set yawDead 8`, and park 2–3 s so the gyro bias re-estimates |

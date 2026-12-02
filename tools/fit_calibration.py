@@ -8,6 +8,7 @@ Protocol (see docs/CALIBRATION.md):
   * tools/logger.py must be running during the runs (it writes logs/session-*.jsonl)
 
     python tools/fit_calibration.py logs/session-*.jsonl --runs calib/runs.csv
+    python tools/fit_calibration.py logs/pose-*.csv --runs calib-runs-<stamp>.csv   # BLE bridge CSVs + dashboard export
     python tools/fit_calibration.py logs/*.jsonl --runs calib/runs.csv --origin 33.6430,-117.8417,90 --plot
 
 runs.csv columns (leave a cell empty if you did not measure it):
@@ -34,6 +35,18 @@ def load_runs(log_paths):
     """label -> list of pose dicts in receive order."""
     runs = defaultdict(list)
     for p in log_paths:
+        if str(p).endswith(".csv"):  # logs/pose-*.csv from ble_bridge.py / logger.py
+            with open(p) as fh:
+                for r in csv.DictReader(fh):
+                    if r.get("label", "none") in ("", "none") or r.get("drv_s", "") == "":
+                        continue
+                    d = {k: r[k] for k in ("label",)}
+                    for k in ("drv_s", "vib_int", "yaw_raw", "t_ms", "x_m", "y_m", "dist_m", "mv", "vib_g"):
+                        if r.get(k, "") != "":
+                            d[k] = float(r[k])
+                    d["_rx"] = float(r["rx_unix"])
+                    runs[d["label"]].append(d)
+            continue
         with open(p) as fh:
             for line in fh:
                 try:
@@ -63,15 +76,28 @@ def run_series(poses):
     else:  # older firmware: 1 Hz poses
         t = np.arange(1, len(poses) + 1, dtype=float)
     warn = None
+    # Repair sensor stalls (firmware before Dec 2026): an I2C error froze the sensor loop ~1 s and that second was
+    # not counted as driving. If the car was driving on both sides of a car-clock gap, credit the gap.
+    if all(k in p for p in poses for k in ("t_ms", "mv")) and len(poses) > 1:
+        tm = np.array([p["t_ms"] for p in poses], float) / 1000.0
+        mv = np.array([p["mv"] for p in poses], float) > 0.5
+        vib = np.array([p.get("vib_g", 0.0) for p in poses], float)
+        dt, dT = np.diff(tm), np.diff(T)
+        stall = (dt > 0.3) & (dT < 0.5 * dt) & mv[1:] & mv[:-1]
+        add = np.where(stall, dt - dT, 0.0)
+        if add.sum() > 0:
+            T = T + np.r_[0.0, np.cumsum(add)]
+            V = V + np.r_[0.0, np.cumsum(add * vib[1:])]
+            warn = f"repaired {stall.sum()} sensor stalls: +{add.sum():.1f} s driving (heading in them is lost)"
     if T[0] > 1.5:  # label was set long after reset: measure from the first labelled pose instead
-        warn = f"first pose already has drv_s={T[0]:.1f}s (reset before labelling?) -> using it as start"
+        warn = (warn + "; " if warn else "") + f"first pose already has drv_s={T[0]:.1f}s (reset before labelling?) -> using it as start"
         T, V, P, t = T - T[0], V - V[0], P - P[0], t - t[0]
     z = np.zeros(1)
     return dict(T=np.r_[z, T], V=np.r_[z, V], P=np.r_[z, P], t=np.r_[z, t], warn=warn)
 
 
 def load_truth(path, origin):
-    rows = []
+    rows, noted = [], []
     with open(path) as fh:
         for r in csv.DictReader(fh):
             if not r.get("run") or r["run"].startswith("#"):
@@ -79,9 +105,12 @@ def load_truth(path, origin):
             f = lambda k: float(r[k]) if r.get(k, "").strip() not in ("", None) else None
             x, y = f("end_x_m"), f("end_y_m")
             if x is None and f("end_lat") is not None:
-                if not origin:
-                    sys.exit(f"{r['run']}: end_lat/end_lon given but no --origin lat,lon,bearing")
-                x, y = latlon_to_local(f("end_lat"), f("end_lon"), *origin)
+                if origin:
+                    x, y = latlon_to_local(f("end_lat"), f("end_lon"), *origin)
+                elif not noted:
+                    noted.append(1)
+                    print("  (end_lat/end_lon ignored without --origin lat,lon,bearing: fitting path length"
+                          " and heading only)")
             rows.append(dict(run=r["run"].strip(), x=x, y=y, L=f("path_len_m"), hdg=f("end_hdg_deg")))
     return rows
 
@@ -179,7 +208,9 @@ def end_errors(params, model, data):
         e = math.hypot(x - tr["x"], y - tr["y"]) if tr["x"] is not None else float("nan")
         eh = wrap180(h - tr["hdg"]) if tr["hdg"] is not None else float("nan")
         Lref = tr["L"] if tr["L"] is not None else L
-        out.append(dict(run=tr["run"], e=e, eh=eh, pct=100 * e / Lref if Lref > 0 else float("nan"), pred=(x, y, h, L)))
+        eL = L - tr["L"] if tr["L"] is not None else float("nan")
+        out.append(dict(run=tr["run"], e=e, eh=eh, eL=eL, pct=100 * e / Lref if Lref > 0 else float("nan"),
+                        pred=(x, y, h, L)))
     return out
 
 
@@ -220,7 +251,7 @@ def length_fits(data):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("logs", nargs="+", help="logs/session-*.jsonl from tools/logger.py")
+    ap.add_argument("logs", nargs="+", help="logs/session-*.jsonl (logger.py) or logs/pose-*.csv (ble_bridge.py)")
     ap.add_argument("--runs", required=True, help="truth CSV (see calib/runs_template.csv)")
     ap.add_argument("--origin", help="start_lat,start_lon,start_bearing_deg (needed for end_lat/end_lon)")
     ap.add_argument("--plot", action="store_true", help="save calib/fit.png (needs matplotlib)")
@@ -272,11 +303,14 @@ def main():
             xi = fit(model, rest, x)
             loo += end_errors(xi, model, [data[i]])
         params = ", ".join(f"{k}={v:.4f}" for k, v in zip(model["p"], x))
-        score = rms([e["e"] for e in loo]) if have_xy else rms([e["eh"] for e in loo])
+        # rank by held-out end-point error, else path-length error (scale-only runs), else heading error
+        have_L = any(not math.isnan(e["eL"]) for e in loo)
+        score = rms([e["e"] for e in loo]) if have_xy else rms([e["eL"] for e in loo]) if have_L else rms([e["eh"] for e in loo])
         print(f"  {name:34s} {params}")
         print(f"      end error RMSE {rms([e['e'] for e in fit_err]):.2f} m ({rms([e['pct'] for e in fit_err]):.1f}% of path)"
               f"   LOO {rms([e['e'] for e in loo]):.2f} m ({rms([e['pct'] for e in loo]):.1f}%)"
-              f"   heading RMSE {rms([e['eh'] for e in fit_err]):.1f} deg")
+              f"   heading RMSE {rms([e['eh'] for e in fit_err]):.1f} deg"
+              f"   path-length LOO {rms([e['eL'] for e in loo]):.2f} m")
         if best is None or score < best[0] - 1e-9:
             best = (score, name, model, x, fit_err)
 
